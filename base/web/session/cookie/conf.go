@@ -1,10 +1,9 @@
 package cookie
 
 import (
+	"errors"
 	"fmt"
 	"strings"
-
-	"github.com/x64c/pola/base/security"
 )
 
 type ExpireMode string
@@ -46,16 +45,6 @@ const (
 	ExpireSliding  ExpireMode = "sliding"
 )
 
-// SessionConf is the cookie session configuration with optional per-shape sub-confs.
-// Each shape's sub-conf is nil if the app doesn't use that shape. One keyring
-// serves both shapes: each shape's cipher is HKDF-derived from it under its
-// own purpose label, so the two are cryptographically distinct.
-type SessionConf struct {
-	Keyring          *security.KeyringConf
-	UserSession      *UserSessionConf
-	AnonymousSession *AnonymousSessionConf
-}
-
 // HKDF purpose labels the cookie ciphers are derived under — distinct from
 // every other purpose even when keyring master keys are shared or reused
 // across config sections.
@@ -64,27 +53,42 @@ const (
 	AnonymousCookieCipherPurpose = "anonymous-cookie"
 )
 
-// UserSessionConf is the cookie session config for the user-bound shape (logged-in users).
+// UserSessionConf is what holds for user sessions themselves. Hosts that
+// share their user sessions have the same one.
 type UserSessionConf struct {
-	ExpireIn            int        `json:"expire_in"` // seconds
-	ExpireMode          ExpireMode `json:"expire_mode"`
-	ExtendThreshold     int        `json:"extend_threshold"` // seconds; for sliding
-	LoginPath           string     `json:"login_path"`
-	MaxSessionsPerUser  int64      `json:"max_sessions_per_user"`
-	IntendedURIExpireIn *int       `json:"intended_uri_expire_in"` // seconds; 0 = the intended-URI cookie is never set
+	ExpireIn           int        `json:"expire_in"` // seconds
+	ExpireMode         ExpireMode `json:"expire_mode"`
+	ExtendThreshold    int        `json:"extend_threshold"` // seconds; for sliding
+	MaxSessionsPerUser int64      `json:"max_sessions_per_user"`
 }
 
-// AnonymousSessionConf is the cookie session config for the anonymous shape —
-// sessions for visitors not logged in (cart, A/B bucket, view tracker, etc.).
+// HostLogin is where ONE host sends a visitor who has no session to log in,
+// and how long it keeps what the visitor asked for. Hosts that share their
+// user sessions may each have their own.
+type HostLogin struct {
+	// LoginPath is the login page's path: on the host itself, or on the host
+	// LoginHostname names.
+	LoginPath string
+	// LoginHostname is the hostname of ANOTHER host these sessions are served
+	// on, whose login page this host uses; empty when the host serves its own.
+	// Only sessions kept under a domain can have it: the login then opens the
+	// session on that hostname, and the browser carries it back.
+	LoginHostname string
+	// IntendedURIExpireIn is how long the intended URI is kept, in seconds;
+	// 0 = it is not kept, and a login ends at its success path.
+	IntendedURIExpireIn int
+}
+
+// AnonymousSessionConf is the conf of anonymous sessions — sessions for
+// visitors not logged in (cart, A/B bucket, view tracker, etc.).
 type AnonymousSessionConf struct {
 	ExpireIn        int        `json:"expire_in"` // seconds
 	ExpireMode      ExpireMode `json:"expire_mode"`
 	ExtendThreshold int        `json:"extend_threshold"` // seconds; for sliding
 }
 
-// validateExpiry checks the expiry fields shared by both shapes. label prefixes
-// every error message (e.g. "user cookie session"). ExtendThreshold is only
-// meaningful — and only checked — in sliding mode; it is ignored in absolute mode.
+// validateExpiry checks the expiry members both shapes have. ExtendThreshold
+// is checked only in sliding mode.
 func validateExpiry(label string, expireIn int, mode ExpireMode, extendThreshold int) error {
 	if expireIn <= 0 {
 		return fmt.Errorf("%s: expire_in must be > 0 (got %d)", label, expireIn)
@@ -101,35 +105,31 @@ func validateExpiry(label string, expireIn int, mode ExpireMode, extendThreshold
 	return nil
 }
 
-// Validate reports the first invalid field in the user-shape config, so a
-// misconfigured conf fails loudly at startup rather than
-// surfacing as obscure runtime behavior. The keyring is validated separately
-// during cipher construction.
 func (c *UserSessionConf) Validate() error {
 	if err := validateExpiry("user cookie session", c.ExpireIn, c.ExpireMode, c.ExtendThreshold); err != nil {
 		return err
 	}
-	if c.LoginPath == "" {
-		return fmt.Errorf("user cookie session: login_path must not be empty")
-	}
-	if !strings.HasPrefix(c.LoginPath, "/") {
-		return fmt.Errorf("user cookie session: login_path must begin with '/' (got %q)", c.LoginPath)
-	}
 	if c.MaxSessionsPerUser < 0 {
 		return fmt.Errorf("user cookie session: max_sessions_per_user must be >= 0 (got %d)", c.MaxSessionsPerUser)
-	}
-	if c.IntendedURIExpireIn == nil {
-		return fmt.Errorf("user cookie session: intended_uri_expire_in must be set (0 = off, > 0 = seconds)")
-	}
-	if *c.IntendedURIExpireIn < 0 {
-		return fmt.Errorf("user cookie session: intended_uri_expire_in must be >= 0 (got %d)", *c.IntendedURIExpireIn)
 	}
 	return nil
 }
 
-// Validate reports the first invalid field in the anonymous-shape config. The
-// anonymous shape has no LoginPath or MaxSessionsPerUser, so only the shared
-// expiry fields are checked.
+func (l HostLogin) Validate() error {
+	switch {
+	case l.LoginPath == "":
+		return errors.New("user cookie session: login_path must not be empty")
+	case !strings.HasPrefix(l.LoginPath, "/"):
+		return fmt.Errorf("user cookie session: login_path must begin with '/' (got %q)", l.LoginPath)
+	case !isLocalPath(l.LoginPath):
+		return fmt.Errorf("user cookie session: login_path must be a path on this site — one leading '/', no backslash (got %q): a browser would read it as another site", l.LoginPath)
+	}
+	if l.IntendedURIExpireIn < 0 {
+		return fmt.Errorf("user cookie session: intended_uri_expire_in must be >= 0 (got %d)", l.IntendedURIExpireIn)
+	}
+	return nil
+}
+
 func (c *AnonymousSessionConf) Validate() error {
 	return validateExpiry("anonymous cookie session", c.ExpireIn, c.ExpireMode, c.ExtendThreshold)
 }

@@ -130,8 +130,10 @@ func (m *FlowManager) ConsumeTicket(w http.ResponseWriter, r *http.Request, retu
 	return t, nil
 }
 
+// cipherContext binds a ticket to the app, the flow cookie and the host. The
+// empty third part and the order are those of the tickets already issued.
 func (m *FlowManager) cipherContext() security.CipherContext {
-	return security.CipherContext{App: m.appName, Host: m.hostName, Location: FlowCookieName}
+	return security.NewCipherContext(m.appName, FlowCookieName, "", m.hostName)
 }
 
 func clearFlowCookie(w http.ResponseWriter) {

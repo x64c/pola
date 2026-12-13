@@ -19,12 +19,14 @@ What it holds:
   fills the seat is the app's, given when the Service is constructed.
 - The `KVDB` reference the managers read and write sessions through.
 - The managers of each session protocol: `BearerSessionManager`, one for
-  the app, and `CookieSessionManagers`, one per host that has cookie
-  sessions, keyed by the host's name. Bearer sessions are the app's — a
-  token is a client's, whatever host it is presented to. Cookie sessions
-  are a host's: a browser keeps a session cookie for one host only, and
-  each host has its own conf and keyring. Each manager is a **concrete type
-  specific to its protocol** — no shared interface. All of this is
+  the app, and the cookie managers, kept by the name of the host they
+  serve in `UserCookieSessionManagers` and `AnonymousCookieSessionManagers`.
+  Bearer sessions are the app's — a token is a client's, whatever host it
+  is presented to. Cookie sessions are a host's: its user sessions and its
+  anonymous ones each have a manager, and hosts that share sessions have
+  the same one (see
+  *Cookie sessions* below). Each manager is a **concrete type specific to
+  its protocol** — no shared interface. All of this is
   available from the moment it is attached and stays available for the
   lifetime of the process.
 
@@ -37,17 +39,71 @@ instance):
 
 Once the Service is constructed, the app attaches the session managers for
 whichever protocols it uses:
-- `CookieSessionManagers[<host name>]` — the cookie manager of one host; one
-  entry per host that has cookie sessions
+- `UserCookieSessionManagers[<host>]`, `AnonymousCookieSessionManagers[<host>]`
+  — the cookie managers of one host, filled by the framework's Prepare calls
 - `BearerSessionManager` — the app's one bearer manager
 
 An app uses one, the other, or both. Unwired fields stay `nil` and the
 middleware paths for those protocols are simply never reached.
 
-A cookie manager serves one host's sessions, so a session cookie from one
-host opens nothing on another — the host's name is in every row key
-(`<app>:<host>:cu:<sid>`) and in the cipher context every cookie value is
-sealed under.
+## Cookie sessions: a host's own, or a cookie family's
+
+A host lists the shapes of cookie sessions it uses — `user` (logged-in
+users) and `anonymous` — and each shape says which cookie it rides on
+(`.web-cookie-session.json`):
+
+```json
+{
+  "keyrings":        { "<keyring>": { "active": "…", "keys": { … } } },
+  "cookie_families": { "<family>":  { "domain": "<domain>", "keyring": "<keyring>" } },
+  "hosts": {
+    "<host>": {
+      "user":      { "cookie": "__Host-", "keyring": "<keyring>", "login_path": "/login", … },
+      "anonymous": { "cookie": "<family>", … }
+    }
+  }
+}
+```
+
+| `"cookie"` | the sessions | the cookie | the keyring |
+|---|---|---|---|
+| `"__Host-"` | the host's own | host-only (`__Host-session`, `__Host-public-session`): returned to the one hostname that set it | named by the shape |
+| a cookie family | shared by every host whose shape names the family: a login on one is a login on all | `Domain=<domain>` (`__Secure-session-<app>.<family>`, `__Secure-public-session-<app>.<family>`) | named by the family; the shape names none |
+
+Each shape of each host is prepared by its own call —
+`PrepareUserCookieSessions(host, …)`, `PrepareAnonymousCookieSessions(host, …)`
+— and gets a manager of its own type; hosts on one family get the same
+manager. The two shapes of a host are independent: it may share its logins
+and keep its anonymous sessions to itself, share both, or neither. One host
+that is reached by several hostnames and wants one login on all of them
+uses a family alone.
+
+Hosts on one family are one of everything for those sessions: one keyring,
+one expiry, one `max_sessions_per_user` counted across them, one on/off
+switch, and a logout on any of them ends the session on all — so their
+conf for the shape is the same. What stays each host's own is what happens
+on that host and nowhere else: its routes, its login flow (a flow leaves
+from a hostname and returns to it), its origin check and CSRF token —
+sharing sessions does not make one host accept another's pages
+(`handlerwrappers.CheckOriginHeader`: `AlsoAllowHosts`) — and where it
+sends a visitor to log in: `login_path` on itself, or, with `login_host`,
+on another host of the same family, after which the browser is returned to
+what the request was for.
+
+Conf that is wrong in itself stops the boot. Conf that is well formed and
+used by nothing — a shape no call prepared, a family or a keyring nothing
+names — is a `[WARN]` line, or stops the boot under `strict_conf`
+(`.core.json`).
+
+A domain cookie is weaker than a host-only one, by what browsers do and no
+server can change: every hostname below the domain receives it, whoever
+serves that hostname, and any of them can set a cookie for the whole
+domain. A manager therefore trusts neither the order nor the number of
+the cookies it is sent: it opens each cookie that has its name, takes the
+one it sealed, and refuses two that name different sessions. It cannot
+see a cookie that replaced the real one — so a family's domain is the
+narrowest that covers its hosts, and a family is used only where every
+hostname below its domain is trusted.
 
 ## Start() / Stop()
 

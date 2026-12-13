@@ -87,10 +87,9 @@ func (c *Core) PrepareWebService(conf web.ServerConf, buildHandlers func(d Deps)
 	if err := conf.Validate(); err != nil {
 		return nil, err
 	}
-	// Every host .web-cookie-session.json gives cookie sessions must have been
-	// prepared by now: this is the last Prepare, and the routes are about to
-	// be served.
-	if err := c.checkCookieSessionHostsPrepared(); err != nil {
+	// This is the last Prepare: cookie sessions the conf gives a host and no
+	// call prepared are conf nothing uses.
+	if err := c.checkCookieSessionsPrepared(); err != nil {
 		return nil, err
 	}
 	if conf.DrainTimeoutSecs >= c.SvcTerminateTimeoutSecs {

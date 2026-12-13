@@ -39,8 +39,8 @@ type HandlerWrapper interface {
 // cannot be served correctly and must be refused, not guessed at.
 //
 // A handler that stands in front of another — a router in front of its
-// routes' wrappers, a recovery in front of a router — passes BindHost on to
-// what it fronts, or what is behind it is never bound.
+// routes' wrappers and handlers, a recovery in front of a router — passes
+// BindHost on to what it fronts, or what is behind it is never bound.
 type HostBinder interface {
 	BindHost(host *Host) error
 }

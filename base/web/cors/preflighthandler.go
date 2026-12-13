@@ -16,7 +16,9 @@ import (
 //
 // A preflight — OPTIONS with Origin and Access-Control-Request-Method — from an origin policy allows, asking for a
 // method and request headers policy allows, gets 204 with Access-Control-Allow-Origin, -Allow-Methods, -Allow-Headers
-// and -Max-Age. Any other origin, method or header gets 403; an OPTIONS request that is not a preflight gets 400.
+// and -Max-Age — and -Allow-Credentials: true when the Conf allows credentials, without which a browser does not
+// send the request it asked about with them. Any other origin, method or header gets 403; an OPTIONS request that is
+// not a preflight gets 400.
 // Refused when building: a Conf that Conf.Validate refuses, no AllowMethods, a method or header that is not a token.
 func PreflightHandler(policy Policy) (http.Handler, error) {
 	if err := policy.Conf.Validate(); err != nil {
@@ -89,6 +91,9 @@ func PreflightHandler(policy Policy) (http.Handler, error) {
 			h.Set("Access-Control-Allow-Origin", "*")
 		} else {
 			h.Set("Access-Control-Allow-Origin", origin)
+		}
+		if policy.AllowCredentials { // Validate: never with "*"
+			h.Set("Access-Control-Allow-Credentials", "true")
 		}
 		h.Set("Access-Control-Allow-Methods", allowMethods)
 		if allowHeaders != "" {

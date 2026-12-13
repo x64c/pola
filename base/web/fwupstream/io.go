@@ -32,7 +32,7 @@ func (h *Hub) FetchAccessToken(ctx context.Context, rowKey, clientID string) (st
 	if !found {
 		return "", errs.UpstreamAccessTokenNotFound
 	}
-	plaintext, err := h.TokenCipher.DecodeDecrypt(val, security.CipherContext{Location: rowKey, Field: AccessTokenField(clientID)})
+	plaintext, err := h.TokenCipher.DecodeDecrypt(val, tokenCipherContext(rowKey, AccessTokenField(clientID)))
 	if err != nil {
 		return "", errs.InvalidUpstreamAccessToken.WithDetail("decrypting at-rest upstream access token").WithCause(err)
 	}
@@ -52,7 +52,7 @@ func (h *Hub) FetchRefreshToken(ctx context.Context, rowKey, clientID string) (s
 	if !found {
 		return "", errs.UpstreamRefreshTokenNotFound
 	}
-	plaintext, err := h.TokenCipher.DecodeDecrypt(val, security.CipherContext{Location: rowKey, Field: RefreshTokenField(clientID)})
+	plaintext, err := h.TokenCipher.DecodeDecrypt(val, tokenCipherContext(rowKey, RefreshTokenField(clientID)))
 	if err != nil {
 		return "", errs.InvalidUpstreamRefreshToken.WithDetail("decrypting at-rest upstream refresh token").WithCause(err)
 	}
@@ -94,11 +94,11 @@ func (h *Hub) TokenPairFields(rowKey, clientID, accessTkn, refreshTkn string) (m
 	if h == nil || h.TokenCipher == nil {
 		return nil, errs.UpstreamTokenCipherNotSet
 	}
-	encAccess, err := h.TokenCipher.EncryptEncode([]byte(accessTkn), security.CipherContext{Location: rowKey, Field: AccessTokenField(clientID)})
+	encAccess, err := h.TokenCipher.EncryptEncode([]byte(accessTkn), tokenCipherContext(rowKey, AccessTokenField(clientID)))
 	if err != nil {
 		return nil, errs.Upstream.WithDetail("encrypting upstream access token").WithCause(err)
 	}
-	encRefresh, err := h.TokenCipher.EncryptEncode([]byte(refreshTkn), security.CipherContext{Location: rowKey, Field: RefreshTokenField(clientID)})
+	encRefresh, err := h.TokenCipher.EncryptEncode([]byte(refreshTkn), tokenCipherContext(rowKey, RefreshTokenField(clientID)))
 	if err != nil {
 		return nil, errs.Upstream.WithDetail("encrypting upstream refresh token").WithCause(err)
 	}
@@ -117,7 +117,7 @@ func (h *Hub) StoreAccessToken(ctx context.Context, rowKey, clientID, accessTkn 
 	if h == nil || h.TokenCipher == nil {
 		return errs.UpstreamTokenCipherNotSet
 	}
-	encAccess, err := h.TokenCipher.EncryptEncode([]byte(accessTkn), security.CipherContext{Location: rowKey, Field: AccessTokenField(clientID)})
+	encAccess, err := h.TokenCipher.EncryptEncode([]byte(accessTkn), tokenCipherContext(rowKey, AccessTokenField(clientID)))
 	if err != nil {
 		return errs.Upstream.WithDetail("encrypting upstream access token").WithCause(err)
 	}
@@ -144,4 +144,10 @@ func (h *Hub) RemoveTokens(ctx context.Context, rowKey, clientID string) *errs.E
 		return errs.KVDB.WithDetail("removing upstream token fields").WithCause(err)
 	}
 	return nil
+}
+
+// tokenCipherContext binds a stored token to its row and its field in the
+// row. The empty first part is that of the tokens already stored.
+func tokenCipherContext(rowKey, field string) security.CipherContext {
+	return security.NewCipherContext("", rowKey, field)
 }

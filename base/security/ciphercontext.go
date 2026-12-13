@@ -2,42 +2,32 @@ package security
 
 import "encoding/binary"
 
-// CipherContext states WHERE an at-rest value lives. It is sealed into the
-// ciphertext as associated data — authenticated, not encrypted, not stored —
-// and must be re-supplied, identically, to decrypt. A value moved anywhere
-// else (another row, another field, another cookie) stops decrypting.
+// CipherContext is what a sealed value is bound to: a value sealed under one
+// opens only when the same one is given again. It is authenticated with the
+// ciphertext — not encrypted, not stored.
 //
-// The context is a required parameter, not an option: an optional one would
-// be forgotten at exactly the call sites that need it. Location must be
-// non-empty; App, Field and Host qualify it where the location name alone is
-// not unique (cookie names are package constants shared across apps, and
-// across the hosts one app serves; hash rows hold many fields).
+// It is made of ordered parts whose meaning is the caller's alone. Two
+// contexts are the same exactly when they have the same parts in the same
+// order, an empty part included: ("a", "") is not ("a"). The zero value has
+// no part and is refused by the cipher, so a context cannot be left out.
 type CipherContext struct {
-	App      string // owning app, when Location isn't already app-scoped; empty otherwise
-	Location string // where the value lives: KVDB row key, cookie name — required
-	Field    string // sub-location: hash field name; empty when Location alone identifies it
-	Host     string // owning web host's name, for a cookie of an app that serves several hosts; empty otherwise
+	bound []byte // every part with its length in front, in order
+	named bool   // at least one part is not empty
 }
 
-// render is the canonical byte form sealed as associated data: each part
-// length-prefixed (uvarint), in field order. Length prefixes keep distinct
-// contexts distinct — ("ab","c") never renders like ("a","bc") — and the
-// cipher owning the rendering keeps callers from composing ad-hoc strings
-// that drift between seal and open sites.
-//
-// Host is rendered only when set, after the other three. A context without
-// one therefore renders exactly as it did before Host existed — every value
-// sealed then still opens — and a context with one can never render like a
-// context without: the hostless form is a strict prefix of it.
-func (cc CipherContext) render() []byte {
-	buf := make([]byte, 0, len(cc.App)+len(cc.Location)+len(cc.Field)+len(cc.Host)+8)
-	for _, part := range [...]string{cc.App, cc.Location, cc.Field} {
-		buf = binary.AppendUvarint(buf, uint64(len(part)))
-		buf = append(buf, part...)
+// NewCipherContext is the context of parts, in that order. Whoever seals a
+// kind of value builds its context in one place, so that sealing and opening
+// cannot differ.
+func NewCipherContext(parts ...string) CipherContext {
+	size := 0
+	for _, part := range parts {
+		size += len(part) + binary.MaxVarintLen64
 	}
-	if cc.Host != "" {
-		buf = binary.AppendUvarint(buf, uint64(len(cc.Host)))
-		buf = append(buf, cc.Host...)
+	cc := CipherContext{bound: make([]byte, 0, size)}
+	for _, part := range parts {
+		cc.bound = binary.AppendUvarint(cc.bound, uint64(len(part)))
+		cc.bound = append(cc.bound, part...)
+		cc.named = cc.named || part != ""
 	}
-	return buf
+	return cc
 }

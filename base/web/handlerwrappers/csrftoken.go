@@ -34,7 +34,7 @@ func (m *CSRFToken[UID]) Wrap(inner http.Handler) (http.Handler, error) {
 			responses.WriteErrorJSON(w, http.StatusInternalServerError, errs.DataMissingInContext.WithDetail("SessionData"))
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(reqTkn), []byte(sd.CSRFTkn)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(reqTkn), []byte(sd.CSRFToken())) != 1 {
 			responses.WriteErrorJSON(w, http.StatusForbidden, errs.InvalidCSRFToken)
 			return
 		}

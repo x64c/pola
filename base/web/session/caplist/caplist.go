@@ -18,7 +18,7 @@ import (
 //
 // rowKeyPrefix maps a session ID from the list to its umbrella row's KVDB key
 // as rowKeyPrefix + sessionID. Derive it from the protocol's own row-key
-// function with an empty ID (e.g. UserSessionRowKey("")) so the key format
+// function with an empty ID (e.g. SessionRowKey("")) so the key format
 // stays defined in one place. A plain string, not a function, on purpose: the
 // concat inlines, so the eviction loop compiles as the pre-hoist copies did.
 //

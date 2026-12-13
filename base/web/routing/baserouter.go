@@ -19,14 +19,15 @@ import (
 //
 // What a router does for hosts is pass the word on (web.HostBinder): when the
 // handler table is built, the router is told each host it is listed under,
-// and tells every wrapper mounted on it that needs to know.
+// and tells every wrapper mounted on it, and every route's own handler, that
+// needs to know.
 type BaseRouter struct {
 	*http.ServeMux
-	hostBinders []routeHostBinder // the wrappers mounted on this router that must be told its hosts, with the route each is on
+	hostBinders []routeHostBinder // what on this router must be told its hosts, with the route each is on
 }
 
-// routeHostBinder is one mounted wrapper that must be told the router's hosts,
-// and the route it is mounted on, for the error it may return.
+// routeHostBinder is one wrapper or route handler that must be told the
+// router's hosts, and its route, for the error it may return.
 type routeHostBinder struct {
 	route  string
 	binder web.HostBinder
@@ -39,6 +40,11 @@ func (r *BaseRouter) Handle(pattern string, handler http.Handler, handlerWrapper
 	// Built inner-first; a failure stops the chain there — and PANICS, by
 	// design. See RouteGroup.Handle for the reasoning (stdlib parity,
 	// boot-time fail-fast).
+	// The route's own handler is asked too, here at boot: a handler that
+	// must know its host (web.HostBinder) is told like any wrapper.
+	if b, ok := handler.(web.HostBinder); ok {
+		r.AddHostBinder(pattern, b)
+	}
 	wrappedHandler := handler
 	// inline slices.Backward
 	for i := len(handlerWrappers) - 1; i >= 0; i-- {
@@ -51,7 +57,15 @@ func (r *BaseRouter) Handle(pattern string, handler http.Handler, handlerWrapper
 		}
 		wrappedHandler = wrapped
 	}
-	r.ServeMux.Handle(pattern, wrappedHandler)
+	r.handleFinished(pattern, wrappedHandler)
+}
+
+// handleFinished registers a handler that is finished: wrapped, and with
+// everything in it that must be told the hosts recorded already. A RouteGroup
+// hands its routes over this way, since Handle would take the wrapped handler
+// for a route's own and record it a second time.
+func (r *BaseRouter) handleFinished(pattern string, handler http.Handler) {
+	r.ServeMux.Handle(pattern, handler)
 }
 
 func (r *BaseRouter) HandleFunc(pattern string, handleFunc func(http.ResponseWriter, *http.Request), handlerWrappers ...web.HandlerWrapper) {
@@ -61,6 +75,7 @@ func (r *BaseRouter) HandleFunc(pattern string, handleFunc func(http.ResponseWri
 func (r *BaseRouter) Group(prefix string, batch func(*RouteGroup), handlerWrappers ...web.HandlerWrapper) *RouteGroup {
 	g := &RouteGroup{
 		Router: r,
+		base:   r,
 		Prefix: prefix,
 		// The group owns its wrapper list (see RouteGroup.Group) — a caller
 		// spreading a shared slice must not alias it into the group.
@@ -72,16 +87,15 @@ func (r *BaseRouter) Group(prefix string, batch func(*RouteGroup), handlerWrappe
 	return g
 }
 
-// AddHostBinder records b, a wrapper mounted on the route named route, as one
-// that must be told this router's hosts. Handle does it for the wrappers it
-// applies; a RouteGroup does it for the ones it applies before handing the
-// route to its router.
+// AddHostBinder records b, a wrapper or the handler of the route named route,
+// as one that must be told this router's hosts. Handle does it for what it is
+// given; a RouteGroup does it for its routes before handing them over.
 func (r *BaseRouter) AddHostBinder(route string, b web.HostBinder) {
 	r.hostBinders = append(r.hostBinders, routeHostBinder{route: route, binder: b})
 }
 
-// BindHost tells every wrapper mounted on this router that needs it that the
-// router serves host. Called once per host the router is listed under, when
+// BindHost tells every wrapper and route handler on this router that needs
+// it that the router serves host. Called once per host the router is listed under, when
 // the web service's handler table is built.
 //
 //   - Returns: nil; the first wrapper's error, naming its route, when one

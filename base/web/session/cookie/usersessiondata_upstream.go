@@ -18,7 +18,7 @@ func (sd *UserSessionData[UID]) UpstreamHub() *fwupstream.Hub { return sd.Mgr.FW
 
 // UpstreamRowKey returns the KVDB row key this session's upstream tokens are
 // stored on — the same row the session itself lives in.
-func (sd *UserSessionData[UID]) UpstreamRowKey() string { return sd.Mgr.UserSessionRowKey(sd.ID) }
+func (sd *UserSessionData[UID]) UpstreamRowKey() string { return sd.Mgr.SessionRowKey(sd.ID) }
 
 // UpstreamAccessSlots returns this request's cache of upstream access-token
 // reads.
@@ -33,7 +33,7 @@ func (sd *UserSessionData[UID]) UpstreamRefreshSlots() *fwupstream.TknSlots { re
 // value UpstreamRowKey computes — so every request on this session holds the
 // same name. Refused at once while another request holds it.
 func (sd *UserSessionData[UID]) HoldUpstreamRefresh(ctx context.Context, fn func(ctx context.Context) error) error {
-	return sd.Mgr.lockingManager.AcquireDoRelease(ctx, sd.Mgr.UserSessionRowKey(sd.ID), fn)
+	return sd.Mgr.lockingManager.AcquireDoRelease(ctx, sd.Mgr.SessionRowKey(sd.ID), fn)
 }
 
 // UpstreamRefreshExtras returns the extra body fields for the refresh request,

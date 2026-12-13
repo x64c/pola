@@ -12,6 +12,15 @@ type RouteGroup struct {
 	Router          // [Embedded]
 	Prefix          string
 	HandlerWrappers []web.HandlerWrapper // Group Handler Wrappers
+
+	base *BaseRouter // Router, when a BaseRouter's Group made this group: finished routes are handed straight to it
+}
+
+// finishedHandlerRouter is a router that takes a route a group has finished
+// (BaseRouter.handleFinished), found by assertion for a group that was not
+// made by a BaseRouter's Group.
+type finishedHandlerRouter interface {
+	handleFinished(pattern string, handler http.Handler)
 }
 
 // hostBinderRecorder is the router a group can hand its HostBinder wrappers
@@ -20,17 +29,18 @@ type hostBinderRecorder interface {
 	AddHostBinder(route string, b web.HostBinder)
 }
 
-// recordHostBinder hands wrapped to the group's router if it is a wrapper
-// that must be told the router's hosts. A router that cannot take it would
-// leave the wrapper never told, serving no host, so that is refused here.
-func (g *RouteGroup) recordHostBinder(route string, wrapped http.Handler) error {
-	b, ok := wrapped.(web.HostBinder)
+// recordHostBinder hands h — a route's own handler, or what a wrapper made of
+// it — to the group's router if it must be told the router's hosts. A router
+// that cannot take it would leave it never told, serving no host, so that is
+// refused here.
+func (g *RouteGroup) recordHostBinder(route string, h http.Handler) error {
+	b, ok := h.(web.HostBinder)
 	if !ok {
 		return nil
 	}
 	rec, ok := g.Router.(hostBinderRecorder)
 	if !ok {
-		return fmt.Errorf("%T must be told the hosts its router serves, and this router (%T) cannot pass them on: it has no AddHostBinder", wrapped, g.Router)
+		return fmt.Errorf("%T must be told the hosts its router serves, and this router (%T) cannot pass them on: it has no AddHostBinder", h, g.Router)
 	}
 	rec.AddHostBinder(route, b)
 	return nil
@@ -100,6 +110,9 @@ func (g *RouteGroup) Handle(subpattern string, handler http.Handler, handlerWrap
 	// fail-fast at the exact moment the mistake is made. Panic rather than
 	// log.Fatal: stdlib parity (http.ServeMux.Handle panics on a bad pattern),
 	// defers run, a host can recover, and the path is testable.
+	if err := g.recordHostBinder(fullPattern, handler); err != nil { // the route's own handler, like any wrapper
+		panic(fmt.Sprintf("routing: route %q: %v", fullPattern, err))
+	}
 	wrappedHandler := handler
 	// inline slices.Backward
 	for i := len(handlerWrappers) - 1; i >= 0; i-- {
@@ -123,7 +136,16 @@ func (g *RouteGroup) Handle(subpattern string, handler http.Handler, handlerWrap
 		}
 		wrappedHandler = wrapped
 	}
-	// Register the fullPattern with the WrappedHandler
+	// The route is finished: it goes to the router as it is. The router's
+	// Handle would take it for a route's own handler and record it again.
+	if g.base != nil && Router(g.base) == g.Router {
+		g.base.handleFinished(fullPattern, wrappedHandler)
+		return
+	}
+	if fr, ok := g.Router.(finishedHandlerRouter); ok {
+		fr.handleFinished(fullPattern, wrappedHandler)
+		return
+	}
 	g.Router.Handle(fullPattern, wrappedHandler)
 }
 
@@ -151,7 +173,8 @@ func (g *RouteGroup) Group(subPrefix string, batch func(*RouteGroup), handlerWra
 	wrappers = append(wrappers, handlerWrappers...)
 
 	subg := &RouteGroup{
-		Router:          g.Router,             // same router
+		Router:          g.Router, // same router
+		base:            g.base,
 		Prefix:          g.Prefix + subPrefix, // extended prefix
 		HandlerWrappers: wrappers,
 	}

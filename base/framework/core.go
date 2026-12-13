@@ -28,7 +28,6 @@ import (
 	"github.com/x64c/pola/base/web/fwupstream"
 	"github.com/x64c/pola/base/web/requests"
 	"github.com/x64c/pola/base/web/session"
-	"github.com/x64c/pola/base/web/session/cookie"
 	"github.com/x64c/pola/base/web/sse"
 )
 
@@ -36,8 +35,9 @@ type Core struct {
 	// Identity — NewCore only. Unexported on purpose: what multiple launched
 	// instances must agree on may be changed neither by app code between
 	// Prepares nor by a conf key the decoder would quietly honor.
-	appName   string
-	coordMode coord.Mode
+	appName    string
+	coordMode  coord.Mode
+	strictConf bool // "strict_conf" of .core.json; see StrictConf
 
 	SvcTerminateTimeoutSecs int                                      `json:"svc_terminate_timeout_secs"` // REQUIRED (> 0). PER-SERVICE Terminate budget (each service gets a fresh deadline, sequentially). Worst-case total = N services × this. That total must fit under the process supervisor's kill window (e.g. systemd < 90s, launchd < 20s, docker stop < 10s).
 	AppRoot                 string                                   `json:"-"`                          // NewCore's argument: the directory holding config/
@@ -72,16 +72,18 @@ type Core struct {
 	udsService           *uds.Service      // PrepareUDSService
 	jobSchedulerService  *jobsched.Service // PrepareJobSchedulerService
 	webService           *web.Service      // PrepareWebService
-	sessionService       *session.Service  // PrepareSessionService, PrepareCookieSessions, PrepareBearerSessions
+	sessionService       *session.Service  // PrepareSessionService, the cookie session Prepares, PrepareBearerSessions
 	throttleService      throttle.Limiter  // PrepareThrottleService (the INTERFACE; see there)
 	sseService           *sse.Service      // PrepareSSEService
 	pubsubBroker         pubsubs.Broker    // PreparePubSubService (the INTERFACE: the app built and chose the broker)
 	actionLockingManager locking.Manager   // PrepareActionLocks, from the sealed mode; reached through ActionLockingManager
 
-	// cookieSessionConfs is .web-cookie-session.json, host name → that host's
-	// conf: loaded once, by the first PrepareCookieSessions, and compared at
-	// PrepareWebService with the hosts that were prepared.
-	cookieSessionConfs map[string]*cookie.SessionConf
+	// .web-cookie-session.json, loaded once by the first Prepare of cookie
+	// sessions: the set that gives each host its user sessions, and the set
+	// that gives it its anonymous ones.
+	cookieSessionsLoaded bool
+	cookieUserSetOf      map[string]*cookieSessionSet
+	cookieAnonymousSetOf map[string]*cookieSessionSet
 
 	// Core's own services' nodes, retained at their Prepare* so the *Handle
 	// accessors (core_handles.go) can mint gated references. nil = the app

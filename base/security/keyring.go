@@ -131,10 +131,10 @@ func NewKeyringCipher(conf *KeyringConf, appName, purpose string) (*KeyringCiphe
 // EncryptEncode seals plaintext under the active key, bound to cc, and
 // prefixes the active key id.
 func (k *KeyringCipher) EncryptEncode(plaintext []byte, cc CipherContext) (string, error) {
-	if cc.Location == "" {
-		return "", fmt.Errorf("keyring cipher (%s): cipher context Location must not be empty", k.purpose)
+	if !cc.named {
+		return "", fmt.Errorf("keyring cipher (%s): the cipher context names nothing", k.purpose)
 	}
-	encoded, err := k.ciphers[k.activeKid].SealEncode(plaintext, cc.render())
+	encoded, err := k.ciphers[k.activeKid].SealEncode(plaintext, cc.bound)
 	if err != nil {
 		return "", err
 	}
@@ -147,8 +147,8 @@ func (k *KeyringCipher) EncryptEncode(plaintext []byte, cc CipherContext) (strin
 // value is foreign); an open failure under a known key names the key — the
 // value was moved, tampered with, or the key material changed under that id.
 func (k *KeyringCipher) DecodeDecrypt(encoded string, cc CipherContext) ([]byte, error) {
-	if cc.Location == "" {
-		return nil, fmt.Errorf("keyring cipher (%s): cipher context Location must not be empty", k.purpose)
+	if !cc.named {
+		return nil, fmt.Errorf("keyring cipher (%s): the cipher context names nothing", k.purpose)
 	}
 	kid, rest, found := strings.Cut(encoded, ".")
 	if !found {
@@ -159,7 +159,7 @@ func (k *KeyringCipher) DecodeDecrypt(encoded string, cc CipherContext) ([]byte,
 		return nil, fmt.Errorf("keyring cipher (%s): ciphertext names key id %q, not in the keyring (have %s)",
 			k.purpose, kid, joinKids(k.ciphers))
 	}
-	plaintext, err := cipher.DecodeOpen(rest, cc.render())
+	plaintext, err := cipher.DecodeOpen(rest, cc.bound)
 	if err != nil {
 		return nil, fmt.Errorf("keyring cipher (%s): key %q: %w", k.purpose, kid, err)
 	}

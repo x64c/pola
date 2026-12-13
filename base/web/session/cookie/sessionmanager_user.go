@@ -9,87 +9,121 @@ import (
 	"time"
 
 	"github.com/x64c/pola/base/errs"
+	"github.com/x64c/pola/base/kvdbs"
+	"github.com/x64c/pola/base/locking"
 	"github.com/x64c/pola/base/security"
 	"github.com/x64c/pola/base/web/session/caplist"
 )
 
-// UserSessionRowKey is the KVDB key of a user session's row:
-// <app>:<host>:cu:<session id>. The host's name is in it, so two hosts of one
-// app never share a row, whatever the session id.
-func (m *SessionManager) UserSessionRowKey(sessionID string) string {
-	return m.appName + ":" + m.hostName + ":cu:" + sessionID
+// UserSessionManager owns the cookie sessions of logged-in users of one
+// Scope: one is created when a login finishes, read back from its cookie on
+// every request, listed per user under a cap, and ended at logout. It also
+// knows where each of its hosts sends a visitor without one to log in.
+type UserSessionManager struct {
+	sessions
+	Conf *UserSessionConf
+
+	rowKeyPrefix  string // "<app>:<name>:cu:" — ":fu:" for sessions kept under a domain; see storedKeyPrefix
+	listKeyPrefix string // the same with "cul" / "ful": a user's list of sessions
+
+	logins    map[string]*HostLogin // by host name
+	soleLogin *HostLogin            // the one login of a manager that serves one host
+
+	// Set when a host uses another host's login page: the intended URI then
+	// travels in a cookie of the sessions' domain.
+	domainIntendedURI           bool
+	domainIntendedURICookieName string
+	intendedURICC               security.CipherContext
+	hostnames                   map[string]struct{} // scope.Hostnames as a set: where such a login may return the browser to
 }
 
-// userSessionListKey is the KVDB key of a user's session list on this host —
-// what max_sessions_per_user counts: <app>:<host>:cul:<uid>. Per host, so a
-// login on one host never evicts the user's session on another.
-func (m *SessionManager) userSessionListKey(uidStr string) string {
-	return m.appName + ":" + m.hostName + ":cul:" + uidStr
+// NewUserSessionManager builds the manager of scope's user sessions. logins
+// has the login of every host of the scope, by host name. Cipher and
+// FWUpstream are the caller's to set afterwards.
+func NewUserSessionManager(appName string, scope Scope, conf *UserSessionConf, logins map[string]HostLogin, kvdb kvdbs.DB, lockingManager locking.Manager) (*UserSessionManager, error) {
+	if err := scope.CheckUserConf(conf, logins); err != nil {
+		return nil, err
+	}
+	m := &UserSessionManager{Conf: conf, logins: make(map[string]*HostLogin, len(logins))}
+	if err := m.init(appName, scope, kvdb, lockingManager, hostOnlyUserCookieName, domainUserCookiePrefix); err != nil {
+		return nil, err
+	}
+	for host, login := range logins {
+		m.logins[host] = &login
+		if login.LoginHostname != "" {
+			m.domainIntendedURI = true
+		}
+	}
+	if len(m.logins) == 1 {
+		m.soleLogin = m.logins[scope.Hosts[0]]
+	}
+	if m.domainIntendedURI {
+		name, err := domainCookieName(domainIntendedURICookiePrefix, appName, scope.Name)
+		if err != nil {
+			return nil, err
+		}
+		m.domainIntendedURICookieName = name
+		m.intendedURICC = m.cookieCipherContext(name)
+		m.hostnames = make(map[string]struct{}, len(scope.Hostnames))
+		for _, hostname := range scope.Hostnames {
+			m.hostnames[hostname] = struct{}{}
+		}
+	}
+	m.rowKeyPrefix, m.listKeyPrefix = m.storedKeyPrefix("cu", "fu"), m.storedKeyPrefix("cul", "ful")
+	return m, nil
 }
 
-func (m *SessionManager) UserSessionRowExists(ctx context.Context, sessionID string) (bool, error) {
-	return m.KVDB.Exists(ctx, m.UserSessionRowKey(sessionID))
+func (m *UserSessionManager) SessionRowKey(sessionID string) string {
+	return m.rowKeyPrefix + sessionID
 }
 
-// CreateUserSession creates a complete user session: NewUserSessionID, then
-// StoreUserSession, then the browser cookie via SetUserSessionCookie.
-func (m *SessionManager) CreateUserSession(ctx context.Context, w http.ResponseWriter, uidStr string) (string, error) {
-	sid, sealedCookieValue, err := m.NewUserSessionID()
+func (m *UserSessionManager) sessionListKey(uidStr string) string { return m.listKeyPrefix + uidStr }
+
+func (m *UserSessionManager) SessionRowExists(ctx context.Context, sessionID string) (bool, error) {
+	return m.KVDB.Exists(ctx, m.SessionRowKey(sessionID))
+}
+
+func (m *UserSessionManager) CreateSession(ctx context.Context, w http.ResponseWriter, uidStr string) (string, error) {
+	sid, sealedCookieValue, err := m.NewSessionID()
 	if err != nil {
 		return "", err
 	}
-	if err = m.StoreUserSession(ctx, sid, uidStr, nil); err != nil {
+	if err = m.StoreSession(ctx, sid, uidStr, nil); err != nil {
 		return "", err
 	}
-	m.SetUserSessionCookie(w, sealedCookieValue)
+	m.SetCookie(w, sealedCookieValue)
 	return sid, nil
 }
 
-// NewUserSessionID makes a new user session's ID and seals it into the value
-// its cookie carries (UserCookieCipher). It writes nothing: a login makes the
-// ID, and everything else that can fail, before StoreUserSession — whose cap
-// eviction then can no longer be followed by a failure.
-func (m *SessionManager) NewUserSessionID() (string, string, error) {
+func (m *UserSessionManager) NewSessionID() (string, string, error) {
 	sessionID := security.GenerateHex(16)
-	sealedCookieValue, err := m.UserCookieCipher.EncryptEncode([]byte(sessionID), m.UserCookieCipherContext())
+	sealedCookieValue, err := m.Cipher.EncryptEncode([]byte(sessionID), m.cc)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to encrypt user session id. %v", err)
 	}
 	return sessionID, sealedCookieValue, nil
 }
 
-// StoreUserSession stores a new user session under sessionID (NewUserSessionID):
-// writes the umbrella row to KVDB — uid + csrf + fields, with sliding TTL, in
-// one write — then pushes sessionID into the per-user cap list (if
-// MaxSessionsPerUser > 0), evicting oldest sessions if over the cap.
-//
-// The eviction is the last write, so a failure before it costs no other
-// session. When the push itself fails nothing was evicted, and the row is
-// deleted again (best effort; its TTL ends it otherwise).
-//
-// fields are what the login writes with the session, e.g.
-// UserUpstreamTokenPairFields; they may not name "uid" or "csrf".
-func (m *SessionManager) StoreUserSession(ctx context.Context, sessionID, uidStr string, fields map[string]any) error {
+func (m *UserSessionManager) StoreSession(ctx context.Context, sessionID, uidStr string, fields map[string]any) error {
 	if _, ok := fields["uid"]; ok {
-		return errors.New("StoreUserSession: fields may not name uid")
+		return errors.New("StoreSession: fields may not name uid")
 	}
 	if _, ok := fields["csrf"]; ok {
-		return errors.New("StoreUserSession: fields may not name csrf")
+		return errors.New("StoreSession: fields may not name csrf")
 	}
 	row := make(map[string]any, len(fields)+2)
 	maps.Copy(row, fields)
 	row["uid"] = uidStr
 	row["csrf"] = security.GenerateBase64RawURL(32)
-	slidingExpiration := time.Duration(m.Conf.UserSession.ExpireIn) * time.Second
-	key := m.UserSessionRowKey(sessionID)
+	slidingExpiration := time.Duration(m.Conf.ExpireIn) * time.Second
+	key := m.SessionRowKey(sessionID)
 	if err := m.KVDB.HashSetFieldsWithKeyTTL(ctx, key, row, slidingExpiration); err != nil {
 		return err
 	}
 
-	if m.Conf.UserSession.MaxSessionsPerUser > 0 {
-		usrSessionListKey := m.userSessionListKey(uidStr)
-		// UserSessionRowKey("") is the row-key prefix: each evicted session's row is deleted at prefix + sid.
-		if err := caplist.PushEvictOverCap(ctx, m.KVDB, usrSessionListKey, sessionID, m.Conf.UserSession.MaxSessionsPerUser, slidingExpiration, m.UserSessionRowKey("")); err != nil {
+	if m.Conf.MaxSessionsPerUser > 0 {
+		usrSessionListKey := m.sessionListKey(uidStr)
+		if err := caplist.PushEvictOverCap(ctx, m.KVDB, usrSessionListKey, sessionID, m.Conf.MaxSessionsPerUser, slidingExpiration, m.SessionRowKey("")); err != nil {
 			_, _ = m.KVDB.Delete(ctx, key)
 			return err
 		}
@@ -98,10 +132,8 @@ func (m *SessionManager) StoreUserSession(ctx context.Context, sessionID, uidStr
 	return nil
 }
 
-// FetchUserSession reads the user session row from KVDB.
-// Returns (nil, nil) if the row doesn't exist (session expired or never existed).
-func (m *SessionManager) FetchUserSession(ctx context.Context, sessionID string) (*UserSessionRow, error) {
-	fields, err := m.KVDB.HashGetFields(ctx, m.UserSessionRowKey(sessionID), "uid", "csrf")
+func (m *UserSessionManager) FetchSession(ctx context.Context, sessionID string) (*UserSessionRow, error) {
+	fields, err := m.KVDB.HashGetFields(ctx, m.SessionRowKey(sessionID), "uid", "csrf")
 	if err != nil {
 		return nil, err
 	}
@@ -114,21 +146,14 @@ func (m *SessionManager) FetchUserSession(ctx context.Context, sessionID string)
 	}, nil
 }
 
-// DestroyUserSession destroys a user session completely: deletes KVDB rows via
-// DeleteUserSessionKVDB and removes the browser cookie via DeleteUserSessionCookie.
-// The cookie removal always runs even if the KVDB delete errored, so the browser
-// won't be left with a stale cookie.
-func (m *SessionManager) DestroyUserSession(ctx context.Context, w http.ResponseWriter, sessionID string) error {
-	err := m.DeleteUserSessionKVDB(ctx, sessionID)
-	m.DeleteUserSessionCookie(w)
+func (m *UserSessionManager) DestroySession(ctx context.Context, w http.ResponseWriter, sessionID string) error {
+	err := m.DeleteSessionKVDB(ctx, sessionID)
+	m.DeleteCookie(w)
 	return err
 }
 
-// DeleteUserSessionKVDB removes a user session's umbrella row and its entry in the
-// per-user session list (if MaxSessionsPerUser > 0). Idempotent — no-op if the
-// session is already gone.
-func (m *SessionManager) DeleteUserSessionKVDB(ctx context.Context, sessionID string) error {
-	row, err := m.FetchUserSession(ctx, sessionID)
+func (m *UserSessionManager) DeleteSessionKVDB(ctx context.Context, sessionID string) error {
+	row, err := m.FetchSession(ctx, sessionID)
 	if err != nil {
 		return err
 	}
@@ -136,98 +161,66 @@ func (m *SessionManager) DeleteUserSessionKVDB(ctx context.Context, sessionID st
 		return nil
 	}
 
-	if m.Conf.UserSession.MaxSessionsPerUser > 0 {
-		usrSessionListKey := m.userSessionListKey(row.UID)
+	if m.Conf.MaxSessionsPerUser > 0 {
+		usrSessionListKey := m.sessionListKey(row.UID)
 		_, _ = m.KVDB.ListRemove(ctx, usrSessionListKey, 0, sessionID)
 	}
 
-	_, _ = m.KVDB.Delete(ctx, m.UserSessionRowKey(sessionID))
+	_, _ = m.KVDB.Delete(ctx, m.SessionRowKey(sessionID))
 	return nil
 }
 
-// ExtendUserSession extends both the KVDB-side TTL and the browser cookie's
-// MaxAge for a user session. Best-effort — Expire silently no-ops if rows are
-// missing.
-func (m *SessionManager) ExtendUserSession(ctx context.Context, w http.ResponseWriter, sessionID, uidStr, encCookieValue string) {
-	m.ExtendUserSessionKVDB(ctx, sessionID, uidStr)
-	m.ExtendUserSessionCookie(w, encCookieValue)
+func (m *UserSessionManager) ExtendSession(ctx context.Context, w http.ResponseWriter, sessionID, uidStr, encCookieValue string) {
+	m.ExtendSessionKVDB(ctx, sessionID, uidStr)
+	m.ExtendCookie(w, encCookieValue)
 }
 
-// ExtendUserSessionKVDB extends the sliding TTL on the user session umbrella row
-// and the per-user cap list row (if MaxSessionsPerUser > 0) using
-// Conf.UserSession.ExpireIn. Best-effort.
-func (m *SessionManager) ExtendUserSessionKVDB(ctx context.Context, sessionID, uidStr string) {
-	m.ExtendUserSessionKVDBWithTTL(ctx, sessionID, uidStr,
-		time.Duration(m.Conf.UserSession.ExpireIn)*time.Second)
+func (m *UserSessionManager) ExtendSessionKVDB(ctx context.Context, sessionID, uidStr string) {
+	m.ExtendSessionKVDBWithTTL(ctx, sessionID, uidStr,
+		time.Duration(m.Conf.ExpireIn)*time.Second)
 }
 
-// ExtendUserSessionKVDBWithTTL extends the TTL on the user session umbrella row
-// and the per-user cap list row (if MaxSessionsPerUser > 0) by the given ttl.
-// Best-effort — Expire calls silently no-op if the row doesn't exist.
-func (m *SessionManager) ExtendUserSessionKVDBWithTTL(ctx context.Context, sessionID, uidStr string, ttl time.Duration) {
-	_, _ = m.KVDB.Expire(ctx, m.UserSessionRowKey(sessionID), ttl)
-	if m.Conf.UserSession.MaxSessionsPerUser > 0 {
-		usrSessionListKey := m.userSessionListKey(uidStr)
+func (m *UserSessionManager) ExtendSessionKVDBWithTTL(ctx context.Context, sessionID, uidStr string, ttl time.Duration) {
+	_, _ = m.KVDB.Expire(ctx, m.SessionRowKey(sessionID), ttl)
+	if m.Conf.MaxSessionsPerUser > 0 {
+		usrSessionListKey := m.sessionListKey(uidStr)
 		_, _ = m.KVDB.Expire(ctx, usrSessionListKey, ttl)
 	}
 }
 
-// SetUserSessionCookie writes the Set-Cookie HTTP response header for a user
-// session, carrying sealedCookieValue (NewUserSessionID). MaxAge matches
-// Conf.UserSession.ExpireIn. HttpOnly + Secure + SameSite=Lax.
-func (m *SessionManager) SetUserSessionCookie(w http.ResponseWriter, sealedCookieValue string) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     UserCookieName,
-		Value:    sealedCookieValue,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   true,
-		MaxAge:   m.Conf.UserSession.ExpireIn,
-		SameSite: http.SameSiteLaxMode,
-	})
+func (m *UserSessionManager) SetCookie(w http.ResponseWriter, sealedCookieValue string) {
+	http.SetCookie(w, m.sessionCookie(sealedCookieValue, m.Conf.ExpireIn))
 }
 
-// ExtendUserSessionCookie resets the user session cookie's MaxAge using
-// Conf.UserSession.ExpireIn. Same encrypted value, new lifetime.
-func (m *SessionManager) ExtendUserSessionCookie(w http.ResponseWriter, encValue string) {
-	m.ExtendUserSessionCookieWithMaxAge(w, encValue, m.Conf.UserSession.ExpireIn)
+func (m *UserSessionManager) ExtendCookie(w http.ResponseWriter, encValue string) {
+	m.ExtendCookieWithMaxAge(w, encValue, m.Conf.ExpireIn)
 }
 
-// ExtendUserSessionCookieWithMaxAge resets the user session cookie's MaxAge to
-// the given seconds, keeping the same encrypted value.
-func (m *SessionManager) ExtendUserSessionCookieWithMaxAge(w http.ResponseWriter, encValue string, maxAge int) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     UserCookieName,
-		Value:    encValue, // SAME encrypted value
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   true,
-		MaxAge:   maxAge,
-		SameSite: http.SameSiteLaxMode,
-	})
+func (m *UserSessionManager) ExtendCookieWithMaxAge(w http.ResponseWriter, encValue string, maxAge int) {
+	http.SetCookie(w, m.sessionCookie(encValue, maxAge)) // SAME encrypted value
 }
 
-func (m *SessionManager) DeleteUserSessionCookie(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     UserCookieName,
-		Path:     "/",
-		MaxAge:   -1, // Delete
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteLaxMode,
-	})
+func (m *UserSessionManager) DeleteCookie(w http.ResponseWriter) {
+	http.SetCookie(w, m.sessionCookie("", -1)) // Delete
 }
 
-func (m *SessionManager) VerifyUserSessionCookie(ctx context.Context, r *http.Request) *errs.Error {
-	sessionCookie, err := r.Cookie(UserCookieName)
-	if err != nil {
+func (m *UserSessionManager) OpenCookie(r *http.Request) (sessionID, sealedCookieValue string, present bool, err error) {
+	plain, sealed, present, err := m.openCookie(r)
+	if !present || err != nil {
+		return "", "", present, err
+	}
+	return string(plain), sealed, true, nil
+}
+
+func (m *UserSessionManager) VerifyCookie(ctx context.Context, r *http.Request) *errs.Error {
+	cookieSessionID, _, present, err := m.OpenCookie(r)
+	if !present {
 		return errs.CookieNotFound
 	}
-	cookieSessionID, err := m.UserCookieCipher.DecodeDecrypt(sessionCookie.Value, m.UserCookieCipherContext())
 	if err != nil {
 		return errs.InvalidCookie.WithCause(err)
 	}
-	found, err := m.UserSessionRowExists(ctx, string(cookieSessionID))
+	found, err := m.SessionRowExists(ctx, cookieSessionID)
 	if err != nil {
 		return errs.KVDB.WithDetail("verify user session cookie").WithCause(err)
 	}
@@ -237,29 +230,26 @@ func (m *SessionManager) VerifyUserSessionCookie(ctx context.Context, r *http.Re
 	return nil
 }
 
-// UserSessionIDFromCookie returns the session id the request's user cookie
-// names: ok is false when there is no cookie or it does not decrypt. Decrypt
-// only — no row is read, nothing is written; whether the session is live is
-// not answered here.
-func (m *SessionManager) UserSessionIDFromCookie(r *http.Request) (sessionID string, ok bool) {
-	sessionCookie, err := r.Cookie(UserCookieName)
-	if err != nil {
+func (m *UserSessionManager) SessionIDFromCookie(r *http.Request) (sessionID string, ok bool) {
+	sessionID, _, present, err := m.OpenCookie(r)
+	if !present || err != nil {
 		return "", false
 	}
-	sessionIDBytes, err := m.UserCookieCipher.DecodeDecrypt(sessionCookie.Value, m.UserCookieCipherContext())
-	if err != nil {
-		return "", false
-	}
-	return string(sessionIDBytes), true
+	return sessionID, true
 }
 
-// UserLogoutRedirect clears the user cookie session (KVDB rows + cookie) and redirects
-// to the given path. KVDB cleanup is best-effort; the redirect always proceeds.
-// Caution: writes a redirect response to w; caller should not write to w afterward.
-func (m *SessionManager) UserLogoutRedirect(w http.ResponseWriter, r *http.Request, redirectPath string) {
-	if sessionID, ok := m.UserSessionIDFromCookie(r); ok {
-		_ = m.DeleteUserSessionKVDB(r.Context(), sessionID)
+func (m *UserSessionManager) LogoutRedirect(w http.ResponseWriter, r *http.Request, redirectPath string) {
+	if m.scope.Domain == "" {
+		if sessionID, ok := m.SessionIDFromCookie(r); ok {
+			_ = m.DeleteSessionKVDB(r.Context(), sessionID)
+		}
+	} else {
+		for _, c := range r.CookiesNamed(m.cookieName) {
+			if sessionID, err := m.Cipher.DecodeDecrypt(c.Value, m.cc); err == nil {
+				_ = m.DeleteSessionKVDB(r.Context(), string(sessionID))
+			}
+		}
 	}
-	m.DeleteUserSessionCookie(w)
+	m.DeleteCookie(w)
 	http.Redirect(w, r, redirectPath, http.StatusSeeOther)
 }

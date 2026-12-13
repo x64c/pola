@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 
@@ -24,6 +25,9 @@ import (
 // fields; today that is "svc_terminate_timeout_secs" (required, > 0), the
 // per-service terminate budget. Everything
 // else on Core is set by the Prepare* calls.
+//
+//	"strict_conf"  optional, default false. Conf that is well formed but used
+//	               by nothing is a [WARN] line; true makes it stop the boot.
 //
 // Identity is a deployment fact, not a build fact: one binary runs under any
 // number of confs, and what the two values mean together is this —
@@ -49,8 +53,9 @@ func NewCore(appRoot string) (*Core, error) {
 	// The identity keys, decoded on their own so that they land in the
 	// unexported fields — the decode into Core below cannot reach those.
 	var identity struct {
-		AppName   string `json:"app_name"`
-		CoordMode string `json:"coord_mode"`
+		AppName    string `json:"app_name"`
+		CoordMode  string `json:"coord_mode"`
+		StrictConf bool   `json:"strict_conf"`
 	}
 	if err := json.Unmarshal(confBytes, &identity); err != nil {
 		return nil, fmt.Errorf("NewCore: %s: %w", confPath, err)
@@ -63,7 +68,7 @@ func NewCore(appRoot string) (*Core, error) {
 		return nil, fmt.Errorf("NewCore: \"coord_mode\" in %s: %w", confPath, err)
 	}
 
-	c := &Core{appName: identity.AppName, coordMode: mode, AppRoot: appRoot}
+	c := &Core{appName: identity.AppName, coordMode: mode, strictConf: identity.StrictConf, AppRoot: appRoot}
 	if err := json.Unmarshal(confBytes, c); err != nil {
 		return nil, fmt.Errorf("NewCore: %s: %w", confPath, err)
 	}
@@ -77,6 +82,21 @@ func NewCore(appRoot string) (*Core, error) {
 // under, and the name every instance of this app shares — read once from
 // .core.json by NewCore.
 func (c *Core) AppName() string { return c.appName }
+
+// StrictConf reports "strict_conf" of .core.json: when true, conf the code does
+// not use stops the boot; otherwise it is logged as a warning. Conf that is
+// wrong in itself stops the boot either way.
+func (c *Core) StrictConf() bool { return c.strictConf }
+
+// unusedConf reports conf that is well formed but used by nothing: the boot
+// error under strict_conf, a [WARN] line and nil otherwise.
+func (c *Core) unusedConf(component, format string, a ...any) error {
+	if c.strictConf {
+		return fmt.Errorf(format+" (strict_conf)", a...)
+	}
+	log.Printf("[WARN]["+component+"] unused conf: "+format, a...)
+	return nil
+}
 
 // CoordMode is the app's coordination identity: the implementation family
 // every Prepare* seats its coordination claims from.

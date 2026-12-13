@@ -33,61 +33,62 @@ func (m *CookieSession) Wrap(inner http.Handler) (http.Handler, error) {
 }
 
 // cookieSessionHandler is one mounted CookieSession: the cookie session
-// manager of each host it serves, and the handler behind it.
+// managers of each host it serves, and the handler behind it.
 type cookieSessionHandler struct {
 	appCore    *framework.Core
 	sessHandle framework.ServiceHandle[*session.Service]
 	inner      http.Handler
-	mgrs       perHost[*cookie.SessionManager]
+	mgrs       perHost[cookieSessionsOfHost]
+}
+
+// cookieSessionsOfHost is the cookie session managers of one host; nil for a
+// shape the host does not have.
+type cookieSessionsOfHost struct {
+	user      *cookie.UserSessionManager
+	anonymous *cookie.AnonymousSessionManager
 }
 
 var _ web.HostBinder = (*cookieSessionHandler)(nil)
 
-// BindHost takes host's cookie session manager: on a router that serves two
-// hosts, each host's requests are gated on that host's manager.
+// BindHost takes host's cookie session managers: on a router that serves two
+// hosts, each host's requests are gated on that host's managers.
 func (h *cookieSessionHandler) BindHost(host *web.Host) error {
-	mgr, err := cookieSessionManagerOfHost(h.appCore, host, "CookieSession")
+	user, anonymous, err := cookieSessionManagersOfHost(h.appCore, host, "CookieSession")
 	if err != nil {
 		return err
 	}
-	h.mgrs.bind(host, mgr)
+	of := cookieSessionsOfHost{user: user, anonymous: anonymous}
+	h.mgrs.bind(host, of)
 	return nil
 }
 
+// ServeHTTP gates on every cookie session manager of the request's host: the
+// cookie protocol is in service on a host when all of that host's cookie
+// sessions are.
 func (h *cookieSessionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	mgr, ok := h.mgrs.forRequest(r)
+	of, ok := h.mgrs.forRequest(r)
 	if !ok {
 		refuseUnbound(w, r, "CookieSession")
 		return
 	}
-	if _, ok := h.sessHandle.Get(); !ok || !mgr.Enabled() {
+	if _, ok := h.sessHandle.Get(); !ok || (of.user != nil && !of.user.Enabled()) || (of.anonymous != nil && !of.anonymous.Enabled()) {
 		responses.WriteErrorJSON(w, http.StatusServiceUnavailable, errs.SessionServiceUnavailable.WithDetail("cookie session"))
 		return
 	}
 	h.inner.ServeHTTP(w, r)
 }
 
-// cookieSessionManagerOfHost returns the cookie session manager of host, for
-// the wrapper named who: the manager PrepareCookieSessions attached for that
-// host. It is what binds the cookie wrappers to a host — the sessions a
-// wrapper serves on a request are those of the host the request is for,
-// never another's.
-//
-// It runs at boot, before StartServices admits anything, so the manager is
-// reached on the NODE plane — the handle would refuse Get() here. The
-// per-request gate still asks the handle.
-//
-//   - Returns: the manager; an error naming who when the session service was
-//     never prepared, or when host has no cookie sessions (no entry in
-//     .web-cookie-session.json, or never prepared).
-func cookieSessionManagerOfHost(appCore *framework.Core, host *web.Host, who string) (*cookie.SessionManager, error) {
+// cookieSessionManagersOfHost returns the cookie session managers prepared
+// for host, at boot: an error when the session service is missing or the
+// host has neither shape prepared. who names the wrapper in the error.
+func cookieSessionManagersOfHost(appCore *framework.Core, host *web.Host, who string) (user *cookie.UserSessionManager, anonymous *cookie.AnonymousSessionManager, err error) {
 	sessSvc, _ := appCore.SessionHandle().Node().Service().(*session.Service)
 	if sessSvc == nil {
-		return nil, fmt.Errorf("%s: session service missing — prepare it before wiring this middleware", who)
+		return nil, nil, fmt.Errorf("%s: session service missing — prepare it before wiring this middleware", who)
 	}
-	mgr := sessSvc.CookieSessionManagers[host.Name]
-	if mgr == nil {
-		return nil, fmt.Errorf("%s: host %q has no cookie sessions — it needs an entry in .web-cookie-session.json and a PrepareCookieSessions call, or this route must not be served on that host", who, host.Name)
+	user, anonymous = sessSvc.CookieSessionManagersOf(host.Name)
+	if user == nil && anonymous == nil {
+		return nil, nil, fmt.Errorf("%s: host %q has no cookie sessions prepared — it needs a shape in .web-cookie-session.json and a PrepareUserCookieSessions or PrepareAnonymousCookieSessions call", who, host.Name)
 	}
-	return mgr, nil
+	return user, anonymous, nil
 }

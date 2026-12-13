@@ -30,7 +30,7 @@ import (
 // c.FWUpstream.Clients[...] for outbound requests, or c.FWUpstream's token I/O with
 // your own row key). The session managers merely reference c.FWUpstream and
 // delegate token I/O to it, so for apps that store upstream tokens this must run
-// BEFORE PrepareCookieSessions / PrepareBearerSessions (they copy c.FWUpstream at
+// BEFORE the cookie session Prepares / PrepareBearerSessions (they copy c.FWUpstream at
 // construction).
 //
 // The fwClients arg's keys are the Client ids to construct (each must have a

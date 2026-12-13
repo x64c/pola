@@ -2,6 +2,7 @@ package handlerwrappers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -44,8 +45,8 @@ func (m *CookieUserSession[UID]) Wrap(inner http.Handler) (http.Handler, error) 
 }
 
 // cookieUserSessionHandler is one mounted CookieUserSession: for each host it
-// serves, that host's cookie session manager and the authenticating handler
-// its expiry mode calls for.
+// serves, the cookie session manager that host has its user sessions from and
+// the authenticating handler its expiry mode calls for.
 type cookieUserSessionHandler[UID comparable] struct {
 	m          *CookieUserSession[UID]
 	appCore    *framework.Core
@@ -56,32 +57,33 @@ type cookieUserSessionHandler[UID comparable] struct {
 
 // cookieUserSessionOfHost is what cookieUserSessionHandler holds for one host.
 type cookieUserSessionOfHost struct {
-	mgr  *cookie.SessionManager
+	mgr  *cookie.UserSessionManager
 	auth http.Handler // authenticates against mgr, then calls the handler behind
 }
 
 var _ web.HostBinder = (*cookieUserSessionHandler[string])(nil)
 
-// BindHost takes host's cookie session manager and builds the handler that
-// authenticates against it: on a router that serves two hosts, each host's
-// requests are authenticated against that host's sessions.
+// BindHost takes the cookie session manager host has its user sessions from
+// and builds the handler that authenticates against it: on a router that
+// serves two hosts, each host's requests are authenticated against that
+// host's sessions — the same sessions, when the two hosts share them.
 func (h *cookieUserSessionHandler[UID]) BindHost(host *web.Host) error {
-	mgr, err := cookieSessionManagerOfHost(h.appCore, host, "CookieUserSession")
+	mgr, _, err := cookieSessionManagersOfHost(h.appCore, host, "CookieUserSession")
 	if err != nil {
 		return err
 	}
-	if mgr.Conf.UserSession == nil {
-		return fmt.Errorf("CookieUserSession: host %q has no \"user\" shape in .web-cookie-session.json", host.Name)
+	if mgr == nil {
+		return fmt.Errorf("CookieUserSession: host %q has no user cookie sessions prepared — it needs a \"user\" shape in .web-cookie-session.json and a PrepareUserCookieSessions call", host.Name)
 	}
 	var auth http.Handler
-	switch mgr.Conf.UserSession.ExpireMode {
+	switch mgr.Conf.ExpireMode {
 	case cookie.ExpireAbsolute:
-		auth = h.m.absoluteExpHandler(h.inner, mgr)
+		auth = h.m.absoluteExpHandler(h.inner, mgr, host)
 	case cookie.ExpireSliding:
-		auth = h.m.slidingExpHandler(h.inner, mgr)
+		auth = h.m.slidingExpHandler(h.inner, mgr, host)
 	default:
-		// Unreachable with valid config — ExpireMode is validated at PrepareCookieSessions.
-		return fmt.Errorf("CookieUserSession: invalid cookie session expiration mode %q", mgr.Conf.UserSession.ExpireMode)
+		// Unreachable with valid config — ExpireMode is validated when the sessions are prepared.
+		return fmt.Errorf("CookieUserSession: invalid cookie session expiration mode %q", mgr.Conf.ExpireMode)
 	}
 	h.hosts.bind(host, cookieUserSessionOfHost{mgr: mgr, auth: auth})
 	return nil
@@ -104,48 +106,55 @@ func (h *cookieUserSessionHandler[UID]) ServeHTTP(w http.ResponseWriter, r *http
 	of.auth.ServeHTTP(w, r)
 }
 
+// authenticateCookieSession resolves the request's user session against mgr.
+// sealedCookieValue is the session cookie's value as the request carried it:
+// what a sliding extension sets again.
 func (m *CookieUserSession[UID]) authenticateCookieSession(
-	w http.ResponseWriter, r *http.Request, mgr *cookie.SessionManager,
+	w http.ResponseWriter, r *http.Request, mgr *cookie.UserSessionManager, host *web.Host,
 ) (
-	ctx context.Context, sessionCookie *http.Cookie, sessionID string, uidStr string, ok bool, // ok to proceed
+	ctx context.Context, sealedCookieValue string, sessionID string, uidStr string, ok bool, // ok to proceed
 ) {
 	ctx = r.Context()
-	sessionCookie, err := r.Cookie(cookie.UserCookieName)
-	if err != nil { // http.ErrNoCookie
+	sessionID, sealedCookieValue, present, err := mgr.OpenCookie(r)
+	if !present {
 		// Session Cookie Not Found = Non-login Hit to Auth-protected Endpoints
 		// Redirect to Login page setting Intended URI Cookie
-		setIntendedURICookie(w, r, mgr)
-		http.Redirect(w, r, mgr.Conf.UserSession.LoginPath+"?endpoint=protected", http.StatusSeeOther)
-		return nil, nil, "", "", false
+		mgr.SetIntendedURICookie(w, r)
+		http.Redirect(w, r, mgr.LoginLocation(r)+"?endpoint=protected", http.StatusSeeOther)
+		return nil, "", "", "", false
 	}
-	sessionIDBytes, err := mgr.UserCookieCipher.DecodeDecrypt(sessionCookie.Value, mgr.UserCookieCipherContext())
 	if err != nil {
+		if errors.Is(err, cookie.ErrAmbiguousCookie) {
+			// Two cookies name different sessions: one was planted. Refused
+			// with every cookie left as it is — clearing would remove only
+			// the genuine one and make the planted one the session.
+			responses.WriteErrorJSON(w, http.StatusBadRequest, errs.InvalidCookie.WithDetail("conflicting session cookies").WithCause(err))
+			return nil, "", "", "", false
+		}
 		// The cookie names no readable session (garbage, or sealed under a
 		// retired key). Answered like any other invalid session: end it and
 		// send the human back to login. A bare error here would strand the
 		// browser — the cookie would be re-presented on every request.
-		mgr.DeleteUserSessionCookie(w)
-		setIntendedURICookie(w, r, mgr)
-		http.Redirect(w, r, mgr.Conf.UserSession.LoginPath+"?session=invalid", http.StatusSeeOther)
-		return nil, nil, "", "", false
+		mgr.DeleteCookie(w)
+		mgr.SetIntendedURICookie(w, r)
+		http.Redirect(w, r, mgr.LoginLocation(r)+"?session=invalid", http.StatusSeeOther)
+		return nil, "", "", "", false
 	}
-	sessionID = string(sessionIDBytes)
 
-	row, err := mgr.FetchUserSession(ctx, sessionID)
+	row, err := mgr.FetchSession(ctx, sessionID)
 	if err != nil {
 		responses.WriteErrorJSON(w, http.StatusInternalServerError, errs.KVDB.WithDetail("failed to check session").WithCause(err))
-		return nil, nil, "", "", false
+		return nil, "", "", "", false
 	}
 	if row == nil {
 		// Session Not Found. Session might have been Expired.
 		// Redirect to Login page Clearing Session Cookie
-		mgr.DeleteUserSessionCookie(w)
-		setIntendedURICookie(w, r, mgr)
-		http.Redirect(w, r, mgr.Conf.UserSession.LoginPath+"?session=expired", http.StatusSeeOther)
-		return nil, nil, "", "", false
+		mgr.DeleteCookie(w)
+		mgr.SetIntendedURICookie(w, r)
+		http.Redirect(w, r, mgr.LoginLocation(r)+"?session=expired", http.StatusSeeOther)
+		return nil, "", "", "", false
 	}
 	uidStr = row.UID
-	csrfTkn := row.CSRF
 
 	uid, err := m.ParseUID(uidStr)
 	if err != nil {
@@ -154,26 +163,20 @@ func (m *CookieUserSession[UID]) authenticateCookieSession(
 		// (row + cookie) and send the human back to login. A bare error here
 		// would strand the browser in a loop — the cookie would re-present
 		// the same corrupt row on every request with no way back.
-		_ = mgr.DeleteUserSessionKVDB(ctx, sessionID)
-		mgr.DeleteUserSessionCookie(w)
-		setIntendedURICookie(w, r, mgr)
-		http.Redirect(w, r, mgr.Conf.UserSession.LoginPath+"?session=invalid", http.StatusSeeOther)
-		return nil, nil, "", "", false
+		_ = mgr.DeleteSessionKVDB(ctx, sessionID)
+		mgr.DeleteCookie(w)
+		mgr.SetIntendedURICookie(w, r)
+		http.Redirect(w, r, mgr.LoginLocation(r)+"?session=invalid", http.StatusSeeOther)
+		return nil, "", "", "", false
 	}
 
-	ctx = cookie.WithUserSessionData(ctx, &cookie.UserSessionData[UID]{
-		ID:      sessionID,
-		UIDStr:  uidStr,
-		UID:     uid,
-		CSRFTkn: csrfTkn,
-		Mgr:     mgr,
-	})
-	return ctx, sessionCookie, sessionID, uidStr, true
+	ctx = cookie.WithUserSessionData(ctx, cookie.NewUserSessionData(mgr, host, sessionID, uidStr, uid, row.CSRF))
+	return ctx, sealedCookieValue, sessionID, uidStr, true
 }
 
-func (m *CookieUserSession[UID]) absoluteExpHandler(inner http.Handler, mgr *cookie.SessionManager) http.Handler {
+func (m *CookieUserSession[UID]) absoluteExpHandler(inner http.Handler, mgr *cookie.UserSessionManager, host *web.Host) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, _, _, _, ok := m.authenticateCookieSession(w, r, mgr)
+		ctx, _, _, _, ok := m.authenticateCookieSession(w, r, mgr, host)
 		if !ok {
 			return
 		}
@@ -181,26 +184,18 @@ func (m *CookieUserSession[UID]) absoluteExpHandler(inner http.Handler, mgr *coo
 	})
 }
 
-func (m *CookieUserSession[UID]) slidingExpHandler(inner http.Handler, mgr *cookie.SessionManager) http.Handler {
+func (m *CookieUserSession[UID]) slidingExpHandler(inner http.Handler, mgr *cookie.UserSessionManager, host *web.Host) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, sessionCookie, sessionID, uidStr, ok := m.authenticateCookieSession(w, r, mgr)
+		ctx, sealedCookieValue, sessionID, uidStr, ok := m.authenticateCookieSession(w, r, mgr, host)
 		if !ok {
 			return
 		}
 
-		ttl, state, err := mgr.KVDB.TTL(ctx, mgr.UserSessionRowKey(sessionID))
-		if err == nil && state == kvdbs.TTLExpiring && ttl < time.Duration(mgr.Conf.UserSession.ExtendThreshold)*time.Second {
-			mgr.ExtendUserSession(ctx, w, sessionID, uidStr, sessionCookie.Value)
+		ttl, state, err := mgr.KVDB.TTL(ctx, mgr.SessionRowKey(sessionID))
+		if err == nil && state == kvdbs.TTLExpiring && ttl < time.Duration(mgr.Conf.ExtendThreshold)*time.Second {
+			mgr.ExtendSession(ctx, w, sessionID, uidStr, sealedCookieValue)
 		}
 
 		inner.ServeHTTP(w, r.WithContext(ctx))
 	})
-}
-
-// setIntendedURICookie saves a refused request's URI for the login to return to, for
-// intended_uri_expire_in seconds; at 0 nothing is saved and the login goes to its success path.
-func setIntendedURICookie(w http.ResponseWriter, r *http.Request, mgr *cookie.SessionManager) {
-	if expireIn := *mgr.Conf.UserSession.IntendedURIExpireIn; expireIn > 0 {
-		cookie.SetIntendedURICookie(w, r, expireIn)
-	}
 }

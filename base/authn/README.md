@@ -89,7 +89,7 @@ app     ◀─ 200 ────────────────────�
 
 | Side | Parts |
 |---|---|
-| Framework app serving a browser | `authn.FlowManager` · `oidc.Provider` (initiate half; `ClientSecret` empty) · `oidc.AuthCodeRequestHandler` (login endpoint) · `fwauthserver.DelegatedExchangeCallbackHandler` (callback endpoint: ticket → `fwauthserver.Verifier` → `authn.UIDStrResolver` → sealed session id → cookie session with the token pair, one write → `cookie.FinishLogin`) · `cookie.SessionManager` |
+| Framework app serving a browser | `authn.FlowManager` · `oidc.Provider` (initiate half; `ClientSecret` empty) · `oidc.AuthCodeRequestHandler` (login endpoint) · `fwauthserver.DelegatedExchangeCallbackHandler` (callback endpoint: ticket → `fwauthserver.Verifier` → `authn.UIDStrResolver` → sealed session id → cookie session with the token pair, one write → `cookie.FinishLogin`) · `cookie.UserSessionManager` |
 | App holding the token pair itself | No framework part: the initiate half and the refresh ladder are its own code. |
 | Auth server | `oidc.DelegatedExchangeAuthCodeVerifyHandler` (verify endpoint: caller by `Client-Id` → its `oidc.Provider` → `authn.UIDStrResolver` → optional `Admit` (refusal with its own status) → optional `ExtendResponse` (fields added beside the tokens) → ID token signed with the active JWKS key, `Core.SignIDToken` → bearer session) · `oidc.Provider` (verify half; holds the client secret) · `bearer.SessionManager` (a session group per client kind; clients registered by name → opaque id) · `bearer.RefreshAccessTokenHandler` · JWKS |
 
@@ -128,7 +128,7 @@ Parts: `authn.FlowManager` · `oidc.Provider` (both halves) ·
 `oidc.AuthCodeRequestHandler` (login endpoint) ·
 `oidc.DirectExchangeCallbackHandler` (callback endpoint: ticket → verify →
 `authn.UIDStrResolver` → sealed session id → cookie session →
-`cookie.FinishLogin`) · `cookie.SessionManager`.
+`cookie.FinishLogin`) · `cookie.UserSessionManager`.
 
 `authn.UIDStrResolver` is the app's: it maps the verified identity to the
 uid string the session stores, or refuses (answered 401 with its error).
@@ -234,7 +234,7 @@ request context.
 | `BearerUserSession[UID]` | `Authorization: Bearer <token>` | the token's hash resolves to a live, user-bound session row in the KVDB whose group is in `AllowedGroups` (empty = any configured group); `ParseUID` accepts the stored uid | `*bearer.UserSessionData[UID]` | 401 `AccessTokenNotFound`, `BearerSessionNotFound`; 403 `BearerSessionShapeMismatch` (userless session), `BearerSessionGroupNotAllowed` |
 | `BearerClient` | `Client-Id` header | the id is in the bearer client registry (and its group in `AllowedGroups`) | nothing | 401 `BearerClientNotFound` |
 | `BearerSession` | nothing | the bearer protocol is in service | nothing | 503 `SessionServiceUnavailable` |
-| `CookieUserSession[UID]` | the user session cookie | the cookie decrypts, its session row in the KVDB is live (absolute or sliding expiry per `ExpireMode`), `ParseUID` accepts the stored uid | `*cookie.UserSessionData[UID]` | cookie cleared and 303 to `LoginPath` (`?endpoint=protected` when no cookie, `?session=expired`, `?session=invalid`); the intended URI is kept in a cookie for the post-login redirect |
+| `CookieUserSession[UID]` | the user session cookie | the cookie decrypts, its session row in the KVDB is live (absolute or sliding expiry per `ExpireMode`), `ParseUID` accepts the stored uid | `*cookie.UserSessionData[UID]` | cookie cleared and 303 to the login — the host's `login_path`, on itself or on its `login_host` — (`?endpoint=protected` when no cookie, `?session=expired`, `?session=invalid`); the intended URI is kept in a cookie for the post-login redirect |
 | `CookieSession` | nothing | the cookie protocol is in service | nothing | 503 `SessionServiceUnavailable` |
 
 - Bearer access tokens are opaque: the gate hashes the token and looks the

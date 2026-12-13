@@ -18,7 +18,7 @@ func UserCSRFTokenFromContext[UID comparable](ctx context.Context) (string, bool
 	if !ok {
 		return "", false
 	}
-	return sd.CSRFTkn, true
+	return sd.CSRFToken(), true
 }
 
 // AnonymousCSRFTokenFromContext returns the CSRF token attached to the request's
@@ -28,7 +28,7 @@ func AnonymousCSRFTokenFromContext(ctx context.Context) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return sd.CSRFTkn, true
+	return sd.CSRFToken(), true
 }
 
 // CSRFHiddenInputHTML returns the hidden <input> element carrying the CSRF

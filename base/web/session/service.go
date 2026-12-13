@@ -17,8 +17,8 @@ import (
 // managers (bearer, cookie). Each manager is attached at boot by whoever wires
 // the app; nil means the app doesn't use that flavor. Bearer sessions are the
 // app's — a token is a client's, whatever host it is presented to — so there
-// is one bearer manager. Cookie sessions are a host's, so there is one cookie
-// manager per host that has them.
+// is one bearer manager. Cookie sessions are kept apart in sets — a host's
+// own, or one several hosts share — so there is one cookie manager per set.
 //
 // Service runs nothing in the background: the locking manager keeps only what
 // is held right now (see base/locking), so this service's lifecycle is the
@@ -35,11 +35,18 @@ type Service struct {
 	// satisfies Switchable) and is nil if the app doesn't wire that protocol.
 	BearerSessionManager *bearer.SessionManager
 
-	// CookieSessionManagers is the cookie manager of each host that has cookie
-	// sessions, keyed by the host's name (web.Host.Name); a host without them
-	// has no entry. Filled at boot, one host at a time, and only read after
-	// that.
-	CookieSessionManagers map[string]*cookie.SessionManager
+	// The cookie session managers, by the name of the host they serve: the
+	// manager of that host's user sessions and of its anonymous ones, once
+	// prepared. Hosts that share their sessions have the same manager. Filled
+	// at boot, only read after that.
+	UserCookieSessionManagers      map[string]*cookie.UserSessionManager
+	AnonymousCookieSessionManagers map[string]*cookie.AnonymousSessionManager
+}
+
+// CookieSessionManagersOf returns the managers of the cookie sessions served
+// on the host named hostName; nil for a shape the host does not have.
+func (s *Service) CookieSessionManagersOf(hostName string) (user *cookie.UserSessionManager, anonymous *cookie.AnonymousSessionManager) {
+	return s.UserCookieSessionManagers[hostName], s.AnonymousCookieSessionManagers[hostName]
 }
 
 func (s *Service) Name() string {
