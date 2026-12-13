@@ -13,10 +13,11 @@ import (
 )
 
 // Session is the svc-cmd for the session service. Beyond the lifecycle verbs it
-// exposes per-protocol enable/disable, since the session service hosts
-// independently switchable protocols (cookie, bearer). Cookie sessions are a
-// host's, so cookie has one switch per host: "enable cookie" and "disable
-// cookie" act on every host's, and a host name after it on that host's alone.
+// switches the session protocols on and off (svc.Switchable). bearer is one
+// switch. cookie has one switch per manager: the user sessions and the
+// anonymous sessions of a host each have one, and hosts that share sessions
+// share the switch. "enable cookie" acts on all of them, "enable cookie
+// <host>" on those of that host, "enable cookie <host> user" on one.
 type Session struct {
 	AppProvider framework.AppProviderFunc
 	name        string // optional override; defaults to "session"
@@ -30,7 +31,7 @@ func (h *Session) Name() string {
 }
 func (h *Session) Rename(name string) { h.name = name }
 func (h *Session) Usage() string {
-	return "start | stop [--ttl <dur>] | status | enable <protocol> [host] | disable <protocol> [host]"
+	return "start | stop [--ttl <dur>] | status | enable <protocol> [host [user|anonymous]] | disable <protocol> [host [user|anonymous]]"
 }
 
 func (h *Session) Handle(subcmd string, args []string, w io.Writer) error {
@@ -59,7 +60,7 @@ func (h *Session) Handle(subcmd string, args []string, w io.Writer) error {
 	case "status":
 		// fall through to status print
 	default:
-		return fmt.Errorf("unknown subcommand %q (supported: start, stop, status, enable <protocol> [host], disable <protocol> [host])", subcmd)
+		return fmt.Errorf("unknown subcommand %q (supported: start, stop, status, enable <protocol> [host [user|anonymous]], disable <protocol> [host [user|anonymous]])", subcmd)
 	}
 	printSessionStatus(node, s, w)
 	return nil
@@ -70,11 +71,17 @@ func setSessionProtocol(n *framework.ServiceNode, s *session.Service, args []str
 	if len(args) < 1 {
 		return fmt.Errorf("missing protocol name (configured: %s)", strings.Join(names, ", "))
 	}
-	host := ""
+	if len(args) > 3 {
+		return fmt.Errorf("too many arguments: %s <protocol> [host [user|anonymous]]", map[bool]string{true: "enable", false: "disable"}[enable])
+	}
+	host, shape := "", ""
 	if len(args) > 1 {
 		host = args[1]
 	}
-	switches, err := sessionSwitches(s, args[0], host)
+	if len(args) > 2 {
+		shape = args[2]
+	}
+	switches, err := sessionSwitches(s, args[0], host, shape)
 	if err != nil {
 		return err
 	}
@@ -90,22 +97,22 @@ func setSessionProtocol(n *framework.ServiceNode, s *session.Service, args []str
 }
 
 // sessionSwitch is one on/off switch of the session service as the operator
-// sees it: "bearer", or one host's cookie sessions — "cookie[<host>]".
+// sees it: "bearer", or one cookie session manager — "cookie[<hosts>] user"
+// or "cookie[<hosts>] anonymous", <hosts> being the hosts it serves.
 type sessionSwitch struct {
 	Label string
 	svc.Switchable
 }
 
-// sessionSwitches returns the switches a protocol name selects. "bearer" is
-// one switch — bearer sessions are the app's, not a host's — and takes no
-// host. "cookie" is one switch per host that has cookie sessions: with no
-// host, all of them (the whole protocol); with a host's name, that host's
-// alone.
+// sessionSwitches returns the switches the arguments select, in label order.
+// bearer takes no host: bearer sessions are the app's. cookie with no host is
+// every cookie switch; with a host, those of the managers that serve it —
+// also the other hosts' when they share the sessions; with a shape, the one.
 //
-//   - Returns: the switches, in host-name order; an error when the protocol
-//     is unknown or not configured, when a host is given to bearer, or when
-//     the host has no cookie sessions.
-func sessionSwitches(s *session.Service, protocol, host string) ([]sessionSwitch, error) {
+//   - Returns: an error when the protocol is unknown or not configured, when
+//     bearer is given a host, when the shape is neither user nor anonymous,
+//     or when the host has no such cookie sessions.
+func sessionSwitches(s *session.Service, protocol, host, shape string) ([]sessionSwitch, error) {
 	switch protocol {
 	case "bearer":
 		if s.BearerSessionManager == nil {
@@ -116,29 +123,68 @@ func sessionSwitches(s *session.Service, protocol, host string) ([]sessionSwitch
 		}
 		return []sessionSwitch{{"bearer", s.BearerSessionManager}}, nil
 	case "cookie":
-		if len(s.CookieSessionManagers) == 0 {
+		if len(s.UserCookieSessionManagers) == 0 && len(s.AnonymousCookieSessionManagers) == 0 {
 			break
 		}
-		hosts := slices.Sorted(maps.Keys(s.CookieSessionManagers))
-		if host != "" {
-			mgr, ok := s.CookieSessionManagers[host]
-			if !ok {
-				return nil, fmt.Errorf("host %q has no cookie sessions (hosts with cookie sessions: %s)", host, strings.Join(hosts, ", "))
+		if shape != "" && shape != "user" && shape != "anonymous" {
+			return nil, fmt.Errorf("unknown shape %q: user or anonymous", shape)
+		}
+		var switches []sessionSwitch
+		if shape != "anonymous" {
+			switches = append(switches, cookieSwitches(s.UserCookieSessionManagers, "user", host)...)
+		}
+		if shape != "user" {
+			switches = append(switches, cookieSwitches(s.AnonymousCookieSessionManagers, "anonymous", host)...)
+		}
+		if len(switches) == 0 { // only with a host: without one there is at least one manager
+			hosts := slices.Sorted(maps.Keys(s.UserCookieSessionManagers))
+			for _, h := range slices.Sorted(maps.Keys(s.AnonymousCookieSessionManagers)) {
+				if _, both := s.UserCookieSessionManagers[h]; !both {
+					hosts = append(hosts, h)
+				}
 			}
-			return []sessionSwitch{{"cookie[" + host + "]", mgr}}, nil
+			slices.Sort(hosts)
+			what := "cookie sessions"
+			if shape != "" {
+				what = shape + " cookie sessions"
+			}
+			return nil, fmt.Errorf("host %q has no %s (hosts with cookie sessions: %s)", host, what, strings.Join(hosts, ", "))
 		}
-		switches := make([]sessionSwitch, 0, len(hosts))
-		for _, h := range hosts {
-			switches = append(switches, sessionSwitch{"cookie[" + h + "]", s.CookieSessionManagers[h]})
-		}
+		slices.SortFunc(switches, func(a, b sessionSwitch) int { return strings.Compare(a.Label, b.Label) })
 		return switches, nil
 	}
 	return nil, fmt.Errorf("unknown or unconfigured protocol %q (configured: %s)", protocol, strings.Join(sessionProtocolNames(s), ", "))
 }
 
+// cookieSwitches returns one switch per manager in byHost — a manager several
+// hosts share is one switch, labelled with all of them — or, when host is
+// not empty, only the one that serves host.
+func cookieSwitches[M interface {
+	comparable
+	svc.Switchable
+}](byHost map[string]M, shape, host string) []sessionSwitch {
+	hostsOf := make(map[M][]string, len(byHost))
+	for _, h := range slices.Sorted(maps.Keys(byHost)) {
+		hostsOf[byHost[h]] = append(hostsOf[byHost[h]], h)
+	}
+	label := func(m M) string { return "cookie[" + strings.Join(hostsOf[m], ",") + "] " + shape }
+	if host != "" {
+		m, ok := byHost[host]
+		if !ok {
+			return nil
+		}
+		return []sessionSwitch{{label(m), m}}
+	}
+	switches := make([]sessionSwitch, 0, len(hostsOf))
+	for m := range hostsOf {
+		switches = append(switches, sessionSwitch{label(m), m})
+	}
+	return switches
+}
+
 func sessionProtocolNames(s *session.Service) []string {
 	var names []string
-	if len(s.CookieSessionManagers) > 0 {
+	if len(s.UserCookieSessionManagers) > 0 || len(s.AnonymousCookieSessionManagers) > 0 {
 		names = append(names, "cookie")
 	}
 	if s.BearerSessionManager != nil {
@@ -150,7 +196,7 @@ func sessionProtocolNames(s *session.Service) []string {
 func printSessionStatus(n *framework.ServiceNode, s *session.Service, w io.Writer) {
 	printLifecycleStatus(n, w)
 	for _, name := range sessionProtocolNames(s) {
-		switches, _ := sessionSwitches(s, name, "")
+		switches, _ := sessionSwitches(s, name, "", "")
 		for _, sw := range switches {
 			enabled := "disabled"
 			if sw.Enabled() {

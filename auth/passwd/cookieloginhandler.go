@@ -6,6 +6,7 @@ import (
 
 	"github.com/x64c/pola/base/authn"
 	"github.com/x64c/pola/base/errs"
+	"github.com/x64c/pola/base/web"
 	"github.com/x64c/pola/base/web/responses"
 	"github.com/x64c/pola/base/web/session/cookie"
 )
@@ -36,10 +37,17 @@ import (
 // wrong password are one refusal, InvalidCredentials, so none reveals which names exist.
 type CookieLoginHandler struct {
 	Verifier    *Verifier
-	Sessions    *cookie.SessionManager
+	Sessions    *cookie.UserSessionManager
 	Resolve     authn.UIDStrResolver
 	SuccessPath string
 	FailurePath string // "" → refusals answer a JSON error; else they redirect here (303) and the page says so
+}
+
+var _ web.HostBinder = (*CookieLoginHandler)(nil)
+
+// BindHost refuses a host whose user cookie sessions are not Sessions.
+func (h *CookieLoginHandler) BindHost(host *web.Host) error {
+	return cookie.CheckLoginSessions("passwd.CookieLoginHandler", h.Sessions, host)
 }
 
 func (h *CookieLoginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -61,12 +69,12 @@ func (h *CookieLoginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.refuse(w, r, http.StatusUnauthorized, e)
 		return
 	}
-	sessionID, sealedCookieValue, err := h.Sessions.NewUserSessionID()
+	sessionID, sealedCookieValue, err := h.Sessions.NewSessionID()
 	if err != nil {
 		h.refuse(w, r, http.StatusInternalServerError, errs.InternalError.WithDetail("failed to seal session cookie").WithCause(err))
 		return
 	}
-	if err = h.Sessions.StoreUserSession(ctx, sessionID, uidStr, nil); err != nil {
+	if err = h.Sessions.StoreSession(ctx, sessionID, uidStr, nil); err != nil {
 		h.refuse(w, r, http.StatusInternalServerError, errs.KVDB.WithDetail("failed to create session").WithCause(err))
 		return
 	}

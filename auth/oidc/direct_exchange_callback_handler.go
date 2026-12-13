@@ -5,6 +5,7 @@ import (
 
 	"github.com/x64c/pola/base/authn"
 	"github.com/x64c/pola/base/errs"
+	"github.com/x64c/pola/base/web"
 	"github.com/x64c/pola/base/web/responses"
 	"github.com/x64c/pola/base/web/session/cookie"
 )
@@ -33,9 +34,16 @@ type DirectExchangeCallbackHandler struct {
 	Provider    *Provider
 	RedirectURI string
 	Flow        *authn.FlowManager
-	Sessions    *cookie.SessionManager
+	Sessions    *cookie.UserSessionManager
 	Resolve     authn.UIDStrResolver
 	SuccessPath string
+}
+
+var _ web.HostBinder = (*DirectExchangeCallbackHandler)(nil)
+
+// BindHost refuses a host whose user cookie sessions are not Sessions.
+func (h *DirectExchangeCallbackHandler) BindHost(host *web.Host) error {
+	return cookie.CheckLoginSessions("oidc.DirectExchangeCallbackHandler", h.Sessions, host)
 }
 
 func (h *DirectExchangeCallbackHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -70,12 +78,12 @@ func (h *DirectExchangeCallbackHandler) ServeHTTP(w http.ResponseWriter, r *http
 		return
 	}
 
-	sessionID, sealedCookieValue, err := h.Sessions.NewUserSessionID()
+	sessionID, sealedCookieValue, err := h.Sessions.NewSessionID()
 	if err != nil {
 		responses.WriteErrorJSON(w, http.StatusInternalServerError, errs.InternalError.WithDetail("failed to seal session cookie").WithCause(err))
 		return
 	}
-	if err = h.Sessions.StoreUserSession(ctx, sessionID, uidStr, nil); err != nil {
+	if err = h.Sessions.StoreSession(ctx, sessionID, uidStr, nil); err != nil {
 		responses.WriteErrorJSON(w, http.StatusInternalServerError, errs.KVDB.WithDetail("failed to create session").WithCause(err))
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"github.com/x64c/pola/base/authn"
 	"github.com/x64c/pola/base/errs"
 	"github.com/x64c/pola/base/security"
+	"github.com/x64c/pola/base/web"
 	"github.com/x64c/pola/base/web/responses"
 	"github.com/x64c/pola/base/web/session/cookie"
 )
@@ -43,9 +44,16 @@ type DelegatedExchangeCallbackHandler struct {
 	AuthClientID string
 	RedirectURI  string
 	Flow         *authn.FlowManager
-	Sessions     *cookie.SessionManager
+	Sessions     *cookie.UserSessionManager
 	Resolve      authn.UIDStrResolver
 	SuccessPath  string
+}
+
+var _ web.HostBinder = (*DelegatedExchangeCallbackHandler)(nil)
+
+// BindHost refuses a host whose user cookie sessions are not Sessions.
+func (h *DelegatedExchangeCallbackHandler) BindHost(host *web.Host) error {
+	return cookie.CheckLoginSessions("fwauthserver.DelegatedExchangeCallbackHandler", h.Sessions, host)
 }
 
 func (h *DelegatedExchangeCallbackHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -91,17 +99,17 @@ func (h *DelegatedExchangeCallbackHandler) ServeHTTP(w http.ResponseWriter, r *h
 		return
 	}
 
-	sessionID, sealedCookieValue, err := h.Sessions.NewUserSessionID()
+	sessionID, sealedCookieValue, err := h.Sessions.NewSessionID()
 	if err != nil {
 		responses.WriteErrorJSON(w, http.StatusInternalServerError, errs.InternalError.WithDetail("failed to seal session cookie").WithCause(err))
 		return
 	}
-	tokenFields, resErr := h.Sessions.UserUpstreamTokenPairFields(sessionID, h.Verifier.Upstream.ID, authRes.AccessToken, authRes.RefreshToken)
+	tokenFields, resErr := h.Sessions.UpstreamTokenPairFields(sessionID, h.Verifier.Upstream.ID, authRes.AccessToken, authRes.RefreshToken)
 	if resErr != nil {
 		responses.WriteErrorJSON(w, http.StatusInternalServerError, resErr)
 		return
 	}
-	if err = h.Sessions.StoreUserSession(ctx, sessionID, uidStr, tokenFields); err != nil {
+	if err = h.Sessions.StoreSession(ctx, sessionID, uidStr, tokenFields); err != nil {
 		responses.WriteErrorJSON(w, http.StatusInternalServerError, errs.KVDB.WithDetail("failed to create session").WithCause(err))
 		return
 	}

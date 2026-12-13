@@ -1,10 +1,10 @@
 module github.com/x64c/pola/pdfs/fpdf
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/phpdave11/gofpdf v1.4.3
-	github.com/x64c/pola/base v0.4.0
+	github.com/x64c/pola/base v0.5.0
 )
 
 require (
